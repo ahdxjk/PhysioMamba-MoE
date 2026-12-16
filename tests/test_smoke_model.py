@@ -86,6 +86,15 @@ def main():
     assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
     print("Forward + backward gradient check PASSED!")
 
+    model.zero_grad(set_to_none=True)
+    b24 = {k: v[:, -24:] if k in ("valid_step", "cardio", "imu_spec", "imu_wave", "site_mask", "aux") else v for k, v in batch.items()}
+    ssl_rng = torch.Generator(device=device).manual_seed(123)
+    pred_dhr, z_i, z_h = model.ssl_multisite(b24, ssl_rng)
+    assert pred_dhr.shape == (8, 3) and z_i.shape == (8, 32) and z_h.shape == (8, 32)
+    (pred_dhr.pow(2).mean() + (1.0 - (z_i * z_h).sum(dim=-1)).mean()).backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+    print("Multisite SSL (site dropout + slot permutation) check PASSED!")
+
 
 if __name__ == "__main__":
     main()

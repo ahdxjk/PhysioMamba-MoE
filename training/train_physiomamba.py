@@ -19,6 +19,8 @@ from models.residual_and_masking import (
 from training.trainer_core import (
     compute_multigranular_loss,
     make_balanced_weights,
+    multisite_examples,
+    pretrain_multisite,
     pretrain_physio_ssl,
     split_inner_val_uids,
 )
@@ -71,14 +73,26 @@ def fit_fold(
     model = PhysioMambaMoEFinal(cutoff=cutoff).to(store.device)
     model.info["source_tails"] = source_tails
 
-    ssl_cache = CACHE_DIR / "but_ssl_daily.npz"
-    if ssl_cache.exists() and ssl_steps > 0:
-        with np.load(ssl_cache, allow_pickle=False) as f_ssl:
-            pids = f_ssl["pid"].astype(str)
-        use = allowed_ssl_mask(pids, train_uids, set(df["uid"]) | excluded_uids, holdout_but=holdout_but)
-        ssl_pids = set(map(str, pids[use]))
-        if ssl_pids:
-            pretrain_physio_ssl(model, ssl_pids, steps=ssl_steps, device=store.device, seed=seed)
+    native_steps = 0
+    multisite_draws: dict[str, int] = {}
+    if ssl_steps > 0:
+        ssl_pids: set[str] = set()
+        ssl_cache = CACHE_DIR / "but_ssl_daily.npz"
+        if ssl_cache.exists():
+            with np.load(ssl_cache, allow_pickle=False) as f_ssl:
+                pids = f_ssl["pid"].astype(str)
+            use = allowed_ssl_mask(pids, train_uids, set(df["uid"]) | excluded_uids, holdout_but=holdout_but)
+            ssl_pids = set(map(str, pids[use]))
+        # Split SSL updates equally between unlabeled BUT daily segments and multisite source
+        # segments, drawing strictly from source cohorts whenever BUT is held out.
+        native_steps = ssl_steps // 2 if ssl_pids else 0
+        if native_steps > 0:
+            pretrain_physio_ssl(model, ssl_pids, steps=native_steps, device=store.device, seed=seed)
+        multisite_steps = ssl_steps - native_steps
+        if multisite_steps > 0:
+            multisite_draws = pretrain_multisite(
+                model, store, multisite_examples(store, train_ids), steps=multisite_steps, seed=seed
+            )
 
     probs = make_balanced_weights(train_df)
     rng = np.random.default_rng(seed)
@@ -141,6 +155,9 @@ def fit_fold(
         "val_macro_mae_kcal_min": best_val,
         "cutoff": cutoff,
         "parameters": sum(p.numel() for p in model.parameters()),
+        "raw_but_ssl_steps": native_steps,
+        "multisite_ssl_steps": ssl_steps - native_steps,
+        "multisite_ssl_source_draws": multisite_draws,
     }
 
 

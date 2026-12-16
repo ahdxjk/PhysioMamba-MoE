@@ -605,3 +605,33 @@ class PhysioMambaMoE(nn.Module):
         z_i = F.normalize(self.ssl_proj_imu(p_mot), dim=-1)
         z_h = F.normalize(self.ssl_proj_hr(p_hr), dim=-1)
         return pred_dhr, z_i, z_h
+
+    def ssl_multisite(self, batch: dict, rng: torch.Generator):
+        """
+        Multisite cross-modal physiological SSL on causal 120-s source segments (24 ticks):
+        applies random site dropout (p=0.35, preserving nonempty observations) and random
+        site-slot permutation (p=0.35) before dual-stream Mamba-2 encoding.
+        """
+        sm = batch["site_mask"]
+        keep = (torch.rand((len(sm), 1, sm.size(-1)), device=sm.device, generator=rng) > 0.35) & sm
+        keep = torch.where(keep.any(dim=(1, 2))[:, None, None], keep, sm)
+        imu_spec = batch["imu_spec"]
+        imu_wave = batch["imu_wave"]
+        index = torch.randperm(sm.shape[2], device=sm.device, generator=rng)
+        if torch.rand((), device=sm.device, generator=rng) < 0.35:
+            keep = keep[:, :, index]
+            imu_spec = imu_spec[:, :, index]
+            imu_wave = imu_wave[:, :, index]
+
+        s_toks = self.site_enc(imu_spec, imu_wave, keep)
+        mot_tok, mot_int = self.site_router(s_toks, keep)
+        hr_tok, _ = self.hr_gate(
+            batch["cardio"], mot_int, keep.any(dim=-1, keepdim=True).float(), batch["valid_step"]
+        )
+        h_mot = self.mot_ssm2(self.mot_ssm1(mot_tok))
+        h_hr = self.hr_ssm2(self.hr_ssm1(hr_tok))
+
+        pred_dhr = self.ssl_dhr_head(torch.cat([h_mot[:, -1, :], h_hr[:, -1, :]], dim=-1))
+        z_i = F.normalize(self.ssl_proj_imu(h_mot.mean(dim=1)), dim=-1)
+        z_h = F.normalize(self.ssl_proj_hr(h_hr.mean(dim=1)), dim=-1)
+        return pred_dhr, z_i, z_h

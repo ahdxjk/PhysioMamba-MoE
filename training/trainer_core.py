@@ -104,6 +104,85 @@ def pretrain_physio_ssl(
     return model
 
 
+def multisite_examples(store: GPUMultimodalStore, ids: np.ndarray) -> pd.DataFrame:
+    """Select causal 60-s paired source windows (same visit, >=75% HR & IMU coverage) for multisite SSL."""
+    g = store.df.iloc[ids]
+    site_cols = ["chest_cov_60s", "thigh_cov_60s", "wrist_cov_60s", "ankle_cov_60s"]
+    x = g[g["hr_cov_60s"].ge(0.75) & g[site_cols].max(axis=1).ge(0.75)]
+    nxt = x[["session_id", "end_s", "window_id"]].rename(columns={"window_id": "future"}).copy()
+    nxt["end_s"] -= 60
+    paired = x.merge(nxt, on=["session_id", "end_s"], validate="one_to_one")
+    if paired.empty:
+        raise RuntimeError("No eligible paired multisite source segments for SSL.")
+    return paired
+
+
+def pretrain_multisite(
+    model: PhysioMambaMoE,
+    store: GPUMultimodalStore,
+    examples: pd.DataFrame,
+    steps: int,
+    seed: int = 20261204,
+    batch_size: int = 64,
+    lr: float = 2e-3,
+) -> dict[str, int]:
+    """
+    Pretrain the dual-stream encoder on causal 120-s multisite source segments using future HR
+    forecasting (+20s, +60s changes and next-minute mean HR) and symmetric InfoNCE alignment
+    under random site dropout and site-slot permutation.
+    """
+    if steps <= 0:
+        return {}
+    rng = np.random.default_rng(seed)
+    tg = torch.Generator(device=store.device).manual_seed(seed + 18)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-3)
+    weights = make_balanced_weights(examples)
+    ds_counts: dict[str, int] = {}
+
+    model.train()
+    off = torch.arange(-11, 1, device=store.device)
+    for _ in range(steps):
+        rows = examples.iloc[rng.choice(len(examples), size=batch_size, replace=True, p=weights)]
+        for ds, cnt in rows["dataset"].value_counts().items():
+            ds_counts[str(ds)] = ds_counts.get(str(ds), 0) + int(cnt)
+        ids = torch.as_tensor(rows["window_id"].to_numpy(), device=store.device)
+        future = torch.as_tensor(rows["future"].to_numpy(), device=store.device)
+
+        b = store.gather_windows(ids, topology_mode="any_deploy")
+        b = {
+            k: v[:, -24:] if k in ("valid_step", "cardio", "imu_spec", "imu_wave", "site_mask", "aux") else v
+            for k, v in b.items()
+        }
+        j = store.sess_offsets[store.win_sess[future]] + store.win_pos[future]
+        y = store.cardio[j[:, None] + off]
+        last = b["cardio"][:, -1, 0]
+
+        def _mean_hr(k_steps: int) -> torch.Tensor:
+            v = y[:, :k_steps, 1]
+            return (y[:, :k_steps, 0] * v).sum(dim=1) / v.sum(dim=1).clamp_min(1.0)
+
+        v20 = _mean_hr(4)
+        v60 = _mean_hr(12)
+        target = torch.stack([(v20 - last) * 35.0 / 15.0, (v60 - last) * 35.0 / 20.0, v60], dim=1)
+        ok = (b["cardio"][:, -1, 1] > 0.5) & y[:, :4, 1].sum(dim=1).ge(3) & y[:, :, 1].sum(dim=1).ge(9)
+        if ok.sum() < 3:
+            continue
+        b = {k: v[ok] for k, v in b.items()}
+
+        pred_dhr, z_i, z_h = model.ssl_multisite(b, tg)
+        logits = (z_i @ z_h.T) / 0.12
+        labels = torch.arange(len(pred_dhr), device=logits.device)
+        loss_reg = F.smooth_l1_loss(pred_dhr, target[ok], beta=0.25)
+        loss_nce = 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels))
+        loss = loss_reg + 0.25 * loss_nce
+
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+        opt.step()
+    return ds_counts
+
+
 def compute_multigranular_loss(
     out: dict,
     batch: dict,
